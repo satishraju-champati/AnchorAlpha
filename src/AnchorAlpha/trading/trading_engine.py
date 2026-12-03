@@ -180,6 +180,9 @@ class TradingEngine:
 
         self._market_cache_result: bool = True
         self._market_cache_time: float = 0.0
+        # Score each ticker once per day — shared across all configs, reset at midnight
+        self._daily_score_cache: dict[str, any] = {}
+        self._daily_score_date: str = ""
         self._sns_topic_arn = os.environ.get(
             "SNS_TOPIC_ARN",
             "arn:aws:sns:us-east-1:013523127218:anchor-alpha-notifications-prod",
@@ -344,7 +347,6 @@ class TradingEngine:
 
     def _run_research_loop(self, friday_review: bool, market_ok: bool = True):
         configs = self.config_mgr.load_research_configs()
-        scorer_cache: dict[str, ClaudeScorer] = {}
 
         # ── Gather all tickers needed this cycle ─────────────────────────────
         open_tickers: set[str] = set()
@@ -388,27 +390,39 @@ class TradingEngine:
             f"{len(stock_data_cache)} stock data fetched"
         )
 
+        # ── Score each ticker ONCE per day — shared across all 8 configs ──────
+        today_str = date.today().isoformat()
+        if self._daily_score_date != today_str:
+            self._daily_score_cache = {}
+            self._daily_score_date = today_str
+            logger.info("Daily score cache reset for new trading day")
+
+        scorer = ClaudeScorer(api_key=self.secrets["claude_key"], use_sonnet=False)
+        new_scores = 0
+        for ticker in stock_data_cache:
+            if ticker not in self._daily_score_cache:
+                try:
+                    self._daily_score_cache[ticker] = scorer.score_stock(ticker, stock_data_cache[ticker])
+                    new_scores += 1
+                except Exception as e:
+                    logger.error(f"Scoring failed for {ticker}: {e}")
+                    self._daily_score_cache[ticker] = None
+        if new_scores:
+            logger.info(f"Scored {new_scores} new tickers today (daily cache now {len(self._daily_score_cache)} entries)")
+
         # ── Evaluate each config using shared cached data ─────────────────────
         for config in configs:
-            scorer_key = "haiku" if not config.use_sonnet else "sonnet"
-            if scorer_key not in scorer_cache:
-                scorer_cache[scorer_key] = ClaudeScorer(
-                    api_key=self.secrets["claude_key"],
-                    use_sonnet=config.use_sonnet,
-                )
-            scorer = scorer_cache[scorer_key]
-
             try:
                 self._evaluate_research_config(
-                    config, scorer, friday_review, market_ok,
-                    price_cache, dip_cache, stock_data_cache,
+                    config, friday_review, market_ok,
+                    price_cache, dip_cache, stock_data_cache, self._daily_score_cache,
                 )
             except Exception as e:
                 logger.error(f"Error in research config {config.config_id}: {e}", exc_info=True)
 
     def _evaluate_research_config(
-        self, config, scorer: ClaudeScorer, friday_review: bool, market_ok: bool,
-        price_cache: dict, dip_cache: dict, stock_data_cache: dict,
+        self, config, friday_review: bool, market_ok: bool,
+        price_cache: dict, dip_cache: dict, stock_data_cache: dict, score_cache: dict,
     ):
         positions = self.position_mgr.load_research_positions(config.config_id)
 
@@ -418,7 +432,7 @@ class TradingEngine:
                 prices = price_cache.get(position.ticker, [])
                 current_price = prices[-1] if prices else position.entry_price
                 stock_data = stock_data_cache.get(position.ticker, {"ticker": position.ticker})
-                result = scorer.score_stock(position.ticker, stock_data)
+                result = score_cache.get(position.ticker)
                 current_score = result.score if result else position.score_at_entry
 
                 if config.earnings_protection and self.earnings_guard.should_pre_close(position.ticker):
@@ -458,15 +472,15 @@ class TradingEngine:
                 break
             try:
                 self._evaluate_entry_research(
-                    config, scorer, ticker, positions,
-                    price_cache, dip_cache, stock_data_cache,
+                    config, ticker, positions,
+                    price_cache, dip_cache, stock_data_cache, score_cache,
                 )
             except Exception as e:
                 logger.error(f"Entry check failed for {ticker} config={config.config_id}: {e}")
 
     def _evaluate_entry_research(
-        self, config, scorer: ClaudeScorer, ticker: str, positions: list,
-        price_cache: dict, dip_cache: dict, stock_data_cache: dict,
+        self, config, ticker: str, positions: list,
+        price_cache: dict, dip_cache: dict, stock_data_cache: dict, score_cache: dict,
     ):
         if config.earnings_protection and self.earnings_guard.blocks_entry(ticker):
             return
@@ -483,7 +497,7 @@ class TradingEngine:
             logger.debug(f"Skipping {ticker} — market cap below $200B (research)")
             return
 
-        result = scorer.score_stock(ticker, stock_data)
+        result = score_cache.get(ticker)
         score_ceiling = getattr(config, "score_ceiling", 0.65)
         if not result or not (config.score_threshold <= result.score <= score_ceiling):
             logger.debug(f"Skipping {ticker} — score {result.score if result else 'N/A'} outside band [{config.score_threshold:.2f}, {score_ceiling:.2f}]")
@@ -571,7 +585,7 @@ class TradingEngine:
                 prices = get_price_history(position.ticker, self.fmp_key)
                 current_price = prices[-1] if prices else position.entry_price
                 stock_data = build_stock_data(position.ticker, self.fmp_key)
-                result = scorer.score_stock(position.ticker, stock_data)
+                result = score_cache.get(position.ticker)
                 current_score = result.score if result else position.score_at_entry
 
                 if profile.earnings_protection and self.earnings_guard.should_pre_close(position.ticker):
