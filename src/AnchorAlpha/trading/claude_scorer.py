@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 import anthropic
+from anthropic import APIStatusError
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +101,13 @@ class ClaudeScorer:
                 key_risks=data.get("key_risks", []),
                 reasoning=data.get("reasoning", ""),
             )
+        except APIStatusError as e:
+            if e.status_code in (400, 401, 403):
+                # Billing / auth errors — no point retrying, raise so the engine can alert
+                logger.error(f"Claude API fatal error ({e.status_code}) — {e.message}")
+                raise
+            logger.error(f"Failed to score {ticker}: {e}")
+            return None
         except Exception as e:
             logger.error(f"Failed to score {ticker}: {e}")
             return None
